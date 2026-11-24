@@ -6,8 +6,8 @@ import type Highcharts from "highcharts";
 
 import { fireNonCancelableEvent } from "../../internal/events";
 import { ReadonlyAsyncStore } from "../../internal/utils/async-store";
-import { getChartSeries, getSeriesData } from "../../internal/utils/highcharts";
-import { Writeable } from "../../internal/utils/utils";
+import { getChartSeries, getSeriesData, isPointVisible } from "../../internal/utils/highcharts";
+import { isEqualArrays } from "../../internal/utils/utils";
 import { CoreChartProps } from "../interfaces";
 import {
   getChartAccessibleDescription,
@@ -21,9 +21,15 @@ import { ChartExtraHighlight } from "./chart-extra-highlight";
 import { ChartExtraLegend, ReactiveLegendState } from "./chart-extra-legend";
 import { ChartExtraNavigation, ChartExtraNavigationHandlers } from "./chart-extra-navigation";
 import { ChartExtraNodata, ReactiveNodataState } from "./chart-extra-nodata";
-import { ChartExtraPointer, ChartExtraPointerHandlers } from "./chart-extra-pointer";
+import { ChartExtraPointer, ChartExtraPointerHandlers, PointerHoverTarget } from "./chart-extra-pointer";
 import { ChartExtraTooltip, ReactiveTooltipState } from "./chart-extra-tooltip";
-import { ChartExtraZoom, ReactiveZoomState } from "./chart-extra-zoom";
+import { ChartExtraZoom, ChartExtraZoomHandlers, ReactiveZoomState } from "./chart-extra-zoom";
+import { PendingHighlight } from "./highlight-scheduler";
+
+interface HighlightTarget {
+  point: null | Highcharts.Point;
+  group: readonly Highcharts.Point[];
+}
 
 // The API helper injects Cloudscape custom behaviors, and returns the API instance that comes with
 // reactive state and handlers to be assigned as Highcharts options, used by Cloudscape components
@@ -64,7 +70,12 @@ export function useChartAPI(
 
   // Like the visible items, the zoom range requires notifying the helper when it changes. The chart re-renders before
   // the context is updated, so the render still sees the previous range. The range is compared by value.
-  const zoomIndex = [settings.zoomEnabled, state.zoomRange?.x?.startValue, state.zoomRange?.x?.endValue].join("::");
+  const zoomIndex = [
+    settings.zoomEnabled,
+    state.zoomRange === undefined
+      ? "uncontrolled"
+      : `${state.zoomRange?.x?.startValue}:${state.zoomRange?.x?.endValue}`,
+  ].join("::");
   useEffect(() => {
     api.onZoomPropsChange();
   }, [api, zoomIndex]);
@@ -89,7 +100,9 @@ export class ChartAPI {
   private chartExtraLegend = new ChartExtraLegend(this.context);
   private chartExtraNodata = new ChartExtraNodata(this.context);
   private chartExtraAxisTitles = new ChartExtraAxisTitles(this.context);
-  private chartExtraZoom = new ChartExtraZoom(this.context);
+  private chartExtraZoom = new ChartExtraZoom(this.context, this.zoomHandlers);
+  private scheduler = this.context.scheduler;
+  private appliedHighlight: null | HighlightTarget = null;
 
   constructor(
     settings: ChartExtraContext.Settings,
@@ -99,6 +112,7 @@ export class ChartAPI {
     this.context.settings = settings;
     this.context.handlers = handlers;
     this.context.state = state;
+    this.scheduler.onCancel(this.onHighlightCancel);
   }
 
   // The ready() returns true if the chart is initialized and helper methods are safe to use (after Highcharts triggers onChartRender).
@@ -113,6 +127,7 @@ export class ChartAPI {
     const chartAPI = this;
     const onChartLoad: Highcharts.ChartLoadCallbackFunction = function (this) {
       chartAPI.chartExtraPointer.onChartLoad(this);
+      chartAPI.chartExtraZoom.onChartLoad(this);
     };
     const onChartRender: Highcharts.ChartRenderCallbackFunction = function (this) {
       updateChartContext(chartAPI.context, this);
@@ -126,8 +141,8 @@ export class ChartAPI {
       chartAPI.resetColorCounter();
       chartAPI.showMarkersForIsolatedPoints();
     };
-    const onChartClick: Highcharts.ChartClickCallbackFunction = function () {
-      chartAPI.chartExtraPointer.onChartClick(this.hoverPoint);
+    const onChartClick = function (this: Highcharts.Chart): boolean {
+      return chartAPI.chartExtraPointer.onChartClick(this.hoverPoint);
     };
     const onSeriesPointMouseOver: Highcharts.PointMouseOverCallbackFunction = function () {
       chartAPI.chartExtraPointer.onSeriesPointMouseOver(this);
@@ -135,8 +150,8 @@ export class ChartAPI {
     const onSeriesPointMouseOut: Highcharts.PointMouseOutCallbackFunction = function () {
       chartAPI.chartExtraPointer.onSeriesPointMouseOut();
     };
-    const onSeriesPointClick: Highcharts.PointClickCallbackFunction = function () {
-      chartAPI.chartExtraPointer.onSeriesPointClick(this);
+    const onSeriesPointClick = function (this: Highcharts.Point): boolean {
+      return chartAPI.chartExtraPointer.onSeriesPointClick(this);
     };
     return {
       onChartLoad,
@@ -151,6 +166,7 @@ export class ChartAPI {
   // There is no cleanup or destroy event in Highcharts options, so we define a custom one
   // to be used when the React component unmounts.
   public onChartDestroy = () => {
+    this.scheduler.destroy();
     this.chartExtraNavigation.onChartDestroy();
     this.chartExtraPointer.onChartDestroy();
     this.chartExtraTooltip.onChartDestroy();
@@ -200,13 +216,16 @@ export class ChartAPI {
   };
 
   public onZoomPropsChange = () => this.chartExtraZoom.onZoomPropsChange();
-
+  public setZoomCursor = this.chartExtraZoom.setCursor;
+  public setZoomControls = this.chartExtraZoom.setControls;
+  public onZoomCursorKeyDown = this.chartExtraZoom.onCursorKeyDown;
+  public onZoomBlur = this.chartExtraZoom.onBlur;
+  public setZoomButton = this.chartExtraZoom.setZoomButton;
+  public setResetZoomButton = this.chartExtraZoom.setResetButton;
+  public enterZoomMode = () => this.chartExtraZoom.enterZoomMode();
+  public exitZoomMode = () => this.chartExtraZoom.exitZoomMode("toggle");
   // Resets the zoom from the Reset button of the zoom controls.
-  public resetZoom = () => {
-    this.chartExtraZoom.resetZoom();
-    // The Reset button is removed once the reset is applied, so focus moves to the chart as it is pressed.
-    this.chartExtraNavigation.focusChartApplication();
-  };
+  public resetZoom = () => this.chartExtraZoom.resetZoom();
 
   // Hide the tooltip from an action initiated by the tooltip's content
   public hideTooltip = () => {
@@ -227,25 +246,37 @@ export class ChartAPI {
     this.chartExtraLegend.onItemVisibilityChange(items, detail);
 
   // Callbacks used by the legend component when items highlight state changes.
-  public onHighlightChartItems = (itemIds: readonly string[]) => {
-    if (!this.isTooltipPinned) {
-      this.chartExtraHighlight.highlightChartItems(itemIds);
-      this.chartExtraLegend.onHighlightItems(itemIds);
+  public onHighlightChartItems = (itemIds: readonly string[]) => this.highlightChartItems(itemIds);
+  public onEnterLegendItem = (itemId: string, highlight: () => void) => {
+    const commit = () => {
+      const visible = this.chartExtraLegend.get().items.some((item) => item.id === itemId && item.visible);
+      if (visible) {
+        highlight();
+      }
+      return visible;
+    };
+    this.scheduleItemsHighlight("legend", [itemId], commit);
+  };
+  public onLeaveLegendItem = () => {
+    if (this.scheduler.pendingSource === "legend") {
+      this.scheduler.cancel({ notify: false });
     }
   };
   public onClearChartItemsHighlight = () => {
+    this.scheduler.cancel({ notify: false });
     if (!this.isTooltipPinned) {
       this.chartExtraHighlight.clearChartItemsHighlight();
       this.chartExtraLegend.onClearHighlight();
+      this.appliedHighlight = null;
 
       // Notify the consumer that a clear-highlight action was made.
       fireNonCancelableEvent(this.context.handlers.onClearHighlight, { isApiCall: false });
     }
   };
 
-  // Callbacks used for hover and keyboard navigation, and also exposed to the public API to give the ability
-  // to highlight and show tooltip for the given point or group manually.
+  // Callbacks used for hover and keyboard navigation.
   public highlightChartItems = (itemIds: readonly string[]) => {
+    this.scheduler.cancel({ notify: false });
     if (!this.isTooltipPinned) {
       this.chartExtraHighlight.highlightChartItems(itemIds);
       this.chartExtraLegend.onHighlightItems(itemIds);
@@ -254,27 +285,21 @@ export class ChartAPI {
   public setItemsVisible = (visibleItemsIds: readonly string[]) => {
     this.chartExtraLegend.onItemVisibilityChange(visibleItemsIds, { interactionType: "api" });
   };
-  public highlightChartPoint = (point: Highcharts.Point, { isApiCall }: { isApiCall: boolean }) => {
+  public clearChartHighlight = ({ isApiCall, keepLegendHover }: { isApiCall: boolean; keepLegendHover?: boolean }) => {
     if (!this.isTooltipPinned) {
-      this.highlightActions(point, { isApiCall });
-    }
-  };
-  public highlightChartGroup = (group: readonly Highcharts.Point[], { isApiCall }: { isApiCall: boolean }) => {
-    if (!this.isTooltipPinned) {
-      this.highlightActions(group as Writeable<Highcharts.Point[]>, { isApiCall });
-    }
-  };
-  public clearChartHighlight = ({ isApiCall }: { isApiCall: boolean }) => {
-    if (!this.isTooltipPinned) {
-      this.clearHighlightActions({ isApiCall });
+      this.clearHighlightActions({ isApiCall, keepLegendHover });
     }
   };
   public get publicApi() {
     return {
-      highlightItems: (itemIds: readonly string[]) => this.highlightChartItems(itemIds),
+      highlightItems: (itemIds: readonly string[]) =>
+        this.scheduleItemsHighlight("api", itemIds, () => {
+          this.highlightChartItems(itemIds);
+          return true;
+        }),
       setItemsVisible: (visibleItemIds: readonly string[]) => this.setItemsVisible(visibleItemIds),
-      highlightChartPoint: (point: Highcharts.Point) => this.highlightChartPoint(point, { isApiCall: true }),
-      highlightChartGroup: (group: readonly Highcharts.Point[]) => this.highlightChartGroup(group, { isApiCall: true }),
+      highlightChartPoint: (point: Highcharts.Point) => this.highlightTarget("api", point),
+      highlightChartGroup: (group: readonly Highcharts.Point[]) => this.highlightTarget("api", [...group]),
       clearChartHighlight: () => this.clearChartHighlight({ isApiCall: true }),
     };
   }
@@ -290,6 +315,7 @@ export class ChartAPI {
         // Dismiss any visible non-pinned tooltip when ESC is pressed.
         // Returns true if a tooltip was dismissed, false otherwise.
         // Used by ESC handlers at group/point level to decide whether to also navigate.
+        this.scheduler.cancel();
         const tooltipState = this.chartExtraTooltip.get();
         if (tooltipState.visible && !tooltipState.pinned) {
           this.clearChartHighlight({ isApiCall: false });
@@ -325,17 +351,23 @@ export class ChartAPI {
     };
   }
 
+  private get zoomHandlers(): ChartExtraZoomHandlers {
+    return {
+      onHideTooltip: () => this.hideTooltip(),
+    };
+  }
+
   // A set of callbacks required for pointer navigation.
   private get pointerHandlers(): ChartExtraPointerHandlers {
     return {
       onPointHover: (point) => {
-        this.highlightChartPoint(point, { isApiCall: false });
+        this.highlightTarget("pointer", point);
       },
       onGroupHover: (group) => {
-        this.highlightChartGroup(group, { isApiCall: false });
+        this.highlightTarget("pointer", group);
       },
       onHoverLost: () => {
-        this.clearChartHighlight({ isApiCall: false });
+        this.clearChartHighlight({ isApiCall: false, keepLegendHover: true });
       },
       onPointClick: (point) => {
         this.pinTooltipOnPoint(point);
@@ -343,6 +375,7 @@ export class ChartAPI {
       onGroupClick: (group) => {
         this.pinTooltipOnGroup(group);
       },
+      isLocked: () => this.chartExtraZoom.pointerLocked,
     };
   }
 
@@ -434,10 +467,14 @@ export class ChartAPI {
 
   private highlightActions(
     target: Highcharts.Point | Highcharts.Point[],
-    { isApiCall, overrideTooltipLock }: { isApiCall: boolean; overrideTooltipLock?: boolean },
+    {
+      isApiCall,
+      overrideTooltipLock,
+      notify = true,
+    }: { isApiCall: boolean; overrideTooltipLock?: boolean; notify?: boolean },
   ) {
-    const point = Array.isArray(target) ? null : target;
-    const group = Array.isArray(target) ? target : this.context.derived.getPointsByX(target.x);
+    this.scheduler.cancel({ notify: false });
+    const { point, group } = this.getHighlightTarget(target);
 
     if (!this.isTooltipPinned) {
       // Update Highcharts elements state.
@@ -457,21 +494,114 @@ export class ChartAPI {
       }
 
       // Notify the consumer that a highlight action was made.
-      fireNonCancelableEvent(this.context.handlers.onHighlight, { point, group, isApiCall });
+      this.appliedHighlight = { point, group };
+      if (notify) {
+        fireNonCancelableEvent(this.context.handlers.onHighlight, { point, group, isApiCall });
+      }
     }
   }
 
-  private clearHighlightActions = ({ isApiCall }: { isApiCall: boolean }) => {
+  public getLegendScrollDelay = this.chartExtraPointer.getPointerRestDelay;
+
+  private highlightTarget(source: "pointer" | "api", target: PointerHoverTarget) {
+    const isApiCall = source === "api";
+    if (!this.context.settings.hoverDelay) {
+      this.highlightActions(target, { isApiCall });
+      return;
+    }
+    if (this.isAppliedTarget(target)) {
+      this.scheduler.cancel();
+      return;
+    }
+    if (this.scheduler.schedule(source, target, () => this.commitTarget(source, target)) && !this.isTooltipPinned) {
+      const { point, group } = this.getHighlightTarget(target);
+      this.chartExtraTooltip.showCursor(point, group);
+      if (point) {
+        const dimmed = this.chartExtraHighlight.highlightChartPoint(point, { preview: true });
+        this.chartExtraLegend.onHighlightPoint(point, { dimmed });
+      } else {
+        const dimmed = this.chartExtraHighlight.highlightChartGroup(group, { preview: true });
+        this.chartExtraLegend.onHighlightGroup(group, { dimmed });
+      }
+      if (!isApiCall) {
+        fireNonCancelableEvent(this.context.handlers.onHighlight, { point, group, isApiCall: false });
+      }
+    }
+  }
+
+  private commitTarget(source: "pointer" | "api", target: PointerHoverTarget) {
+    if (source === "pointer" && !this.chartExtraPointer.isHovered(target)) {
+      return false;
+    }
+    const isApiCall = source === "api";
+    if (Array.isArray(target)) {
+      const group = target.filter(isPointVisible);
+      if (group.length === 0 && target.length > 0) {
+        return false;
+      }
+      this.highlightActions(group, { isApiCall, notify: isApiCall });
+    } else if (isPointVisible(target)) {
+      this.highlightActions(target, { isApiCall, notify: isApiCall });
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  private scheduleItemsHighlight(source: "legend" | "api", itemIds: readonly string[], commit: () => boolean) {
+    if (this.scheduler.schedule(source, itemIds, commit) && !this.isTooltipPinned) {
+      const dimmed = this.chartExtraHighlight.highlightChartItems(itemIds, { preview: true });
+      this.chartExtraLegend.onHighlightItems(itemIds, { dimmed });
+    }
+  }
+
+  private onHighlightCancel = ({ source }: PendingHighlight, { notify }: { notify: boolean }) => {
+    if (notify && source !== "api" && !this.isTooltipPinned) {
+      if (this.appliedHighlight) {
+        fireNonCancelableEvent(this.context.handlers.onHighlight, { ...this.appliedHighlight, isApiCall: false });
+      } else {
+        fireNonCancelableEvent(this.context.handlers.onClearHighlight, { isApiCall: false });
+      }
+    }
+  };
+
+  private isAppliedTarget(target: PointerHoverTarget) {
+    const applied = this.appliedHighlight;
+    return Array.isArray(target)
+      ? !!applied && applied.point === null && isEqualArrays(applied.group, target, (a, b) => a === b)
+      : applied?.point === target;
+  }
+
+  private getHighlightTarget(target: PointerHoverTarget) {
+    const point = Array.isArray(target) ? null : target;
+    const group = Array.isArray(target) ? target : this.context.derived.getPointsByX(target.x);
+    return { point, group };
+  }
+
+  private clearHighlightActions = ({
+    isApiCall,
+    keepLegendHover,
+  }: {
+    isApiCall: boolean;
+    keepLegendHover?: boolean;
+  }) => {
+    const keepPreview = !!keepLegendHover && this.scheduler.pendingSource === "legend";
+    if (!keepPreview) {
+      this.scheduler.cancel({ notify: false });
+    }
     if (!this.isTooltipPinned) {
       // Update Highcharts elements state.
-      this.chartExtraHighlight.clearChartItemsHighlight();
+      this.chartExtraHighlight.clearChartItemsHighlight({ keepPreview });
 
       // Update tooltip and legend state.
       this.chartExtraTooltip.hideTooltip();
-      this.chartExtraLegend.onClearHighlight();
+      this.chartExtraLegend.onClearHighlight({ keepPreview });
+      this.appliedHighlight = null;
 
       // Notify the consumer that a clear-highlight action was made.
-      fireNonCancelableEvent(this.context.handlers.onClearHighlight, { isApiCall });
+      if (!keepPreview) {
+        fireNonCancelableEvent(this.context.handlers.onClearHighlight, { isApiCall });
+      }
     }
   };
 
